@@ -37,6 +37,9 @@ try {
   assert.ok(!manifest.extensions.some(path => path.includes('pi-polish/extensions/chrome.ts')), 'pi-polish chrome.ts (patches pi internals) is excluded');
   assert.match(readFileSync('vendor/extensions/node_modules/pi-polish/extensions/tools.ts', 'utf8'), /powershell: "bash"/, 'pi-polish groups powershell like bash');
   // pi-polish draws only the diff for edit/write; the patched row must still show harness-env's encoding note to the user.
+  // Files Shiki does not cover (C++) fall back to pi's highlighter, which needs pi's theme as in a real session.
+  const { initTheme } = await import('../node_modules/@earendil-works/pi-coding-agent/dist/index.js');
+  initTheme('dark');
   const plainTheme = new Proxy({}, { get: (_t, key) => key === 'fg' || key === 'bg' ? (_c, s) => s : key === 'bold' || key === 'italic' ? s => s : () => '' });
   const statsLine = (toolName, text, args, details) => polish.toolRenderers[0](toolName, () => undefined)
     .renderResult({ content: [{ type: 'text', text }], details }, { expanded: false, isPartial: false }, plainTheme, { args, isError: false, toolCallId: 'test' })
