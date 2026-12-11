@@ -64,6 +64,19 @@ CLOSERS = {"if": "End If", "for": "Next", "do": "Loop", "while": "Wend", "with":
            "enum": "End Enum"}
 PROCEDURE = re.compile(r"^((public|private|friend|static)\s+)*(sub|function|property\s+(get|let|set))\s+\w+")
 PROCEDURE_KIND = re.compile(r"(sub|function|property)\b")
+# Syntax models borrow from VB.NET, C-like languages or Python; none of it is valid VBA. Strings are blanked first.
+NOT_VBA = [
+    (r"return\s+\S", "VBA에는 Return 값이 없습니다. 함수이름 = 값 뒤에 Exit Function을 쓰세요"),
+    (r"(dim|static)\s.*=", "Dim과 함께 값을 넣을 수 없습니다. Dim x As Long 다음 줄에 x = 1을 쓰세요"),
+    (r".*(\s[+\-*/&]=|\+\+)", "+=, -=, &=, ++는 없습니다. x = x + 1, s = s & t처럼 쓰세요"),
+    (r"continue\s+(for|do)\b", "Continue는 없습니다. 반복 끝에 레이블(NextItem:)을 두고 GoTo NextItem을 쓰세요"),
+    (r"(try|finally|end\s+try|catch(\s+\w+(\s+as\s+[\w.]+)?)?)$",
+     "Try/Catch는 없습니다. On Error GoTo Failed와 Failed: 레이블로 처리하세요"),
+    (r"else\s+if\b", "Else If가 아니라 ElseIf로 붙여 쓰세요"),
+    (r".*(!=|==|\s&&\s|\|\||\bandalso\b|\borelse\b)", "비교는 = 와 <>, 논리는 And·Or·Not을 쓰세요"),
+    (r".*//", "주석은 // 가 아니라 ' 로 시작하세요"),
+    (r"(?!.*\bset\s+[\w.()]+\s*=\s*nothing\b).*(=|<>)\s*nothing\b", "개체 비교는 Is Nothing, 개체 대입은 Set x = Nothing처럼 Set을 쓰세요"),
+]
 
 
 def _strip_comment(line):
@@ -104,7 +117,7 @@ def check_syntax(code):
     for number, line in enumerate(physical, 1):
         part, open_string = _strip_comment(line)
         if open_string:
-            issues.append(f"{number}행: 따옴표(\")가 닫히지 않았습니다")
+            issues.append(f"{number}행: 따옴표(\")가 닫히지 않았습니다(문자열 안의 따옴표는 \\\" 대신 \"\" 두 개)")
             part = part[:part.rfind('"')]
         first = first or number
         if re.search(r"(^|\s)_\s*$", part):
@@ -134,12 +147,16 @@ def check_syntax(code):
             if s.startswith("#"):
                 continue
             procedure = PROCEDURE.match(s)
+            plain = re.sub(r'"[^"]*"', '""', s)
+            hint = next((hint for pattern, hint in NOT_VBA if re.match(pattern, plain)), None)
             end = re.match(r"end\s+(if|sub|function|property|with|select|type|enum)\b", s)
             if procedure and "declare " not in s:
                 kind = PROCEDURE_KIND.match(procedure.group(3)).group(1)
                 for open_kind, line in stack:
                     issues.append(f"{line}행의 {OPENERS[open_kind]}이(가) 닫히지 않았습니다({CLOSERS[open_kind]} 필요)")
                 stack[:] = [(kind, number)]
+            elif hint:
+                issues.append(f"{number}행: {hint}")
             elif end:
                 close(end.group(1), number)
             elif re.match(r"if\b", s):
@@ -437,6 +454,276 @@ def _run_vba(code, document, undo_name, seconds, max_chars):
     return {"document": target.Name, **parse_result(result, max_chars)}
 
 
+PROTECTION = {-1: "none", 0: "revisions only", 1: "comments only", 2: "form fields only", 3: "read only"}
+
+
+def _document_info(document):
+    """A few COM calls, so no VBA: works even when access to the VBA project is blocked."""
+    doc = _target(_word(), document)
+    return {"document": doc.Name, "full_name": doc.FullName, "read_only": bool(doc.ReadOnly), "saved": bool(doc.Saved),
+            "pages": doc.ComputeStatistics(2), "words": doc.ComputeStatistics(0),  # wdStatisticPages, wdStatisticWords
+            "paragraphs": doc.Paragraphs.Count, "sections": doc.Sections.Count, "tables": doc.Tables.Count,
+            "fields": doc.Fields.Count, "tables_of_contents": doc.TablesOfContents.Count,
+            "comments": doc.Comments.Count, "revisions": doc.Revisions.Count,
+            "track_revisions": bool(doc.TrackRevisions), "inline_shapes": doc.InlineShapes.Count,
+            "shapes": doc.Shapes.Count, "protection": PROTECTION.get(doc.ProtectionType, doc.ProtectionType)}
+
+
+def vba_text(name, text):
+    """VBA lines that set the string variable name to text.
+
+    A VBA module keeps its source in the ANSI code page, so anything outside printable ASCII goes in as ChrW of
+    its UTF-16 units instead of turning into '?'; short lines stay under VBA's line length limit.
+    """
+    pieces, plain = [], ""
+    data = text.encode("utf-16-le")
+    for unit in (int.from_bytes(data[i:i + 2], "little") for i in range(0, len(data), 2)):
+        if 32 <= unit < 127 and len(plain) < 80:
+            plain += '""' if unit == 34 else chr(unit)
+            continue
+        if plain:
+            pieces.append(f'"{plain}"')
+            plain = ""
+        if 32 <= unit < 127:
+            plain = '""' if unit == 34 else chr(unit)
+        else:
+            pieces.append(f"ChrW({unit})")
+    if plain:
+        pieces.append(f'"{plain}"')
+    lines = [f'    {name} = ""']
+    for i in range(0, len(pieces), 20):
+        lines.append(f"    {name} = {name} & " + " & ".join(pieces[i:i + 20]))
+    return "\n".join(lines)
+
+
+# Built-in VBA for the fixed tools: ASCII only (see vba_text), Option Explicit, and no Word constants by name.
+TEXT_HELPERS = """
+Private Function CleanText(ByVal s As String) As String
+    s = Replace(s, vbCr & Chr(7), vbTab)
+    s = Replace(s, Chr(7), vbTab)
+    s = Replace(s, vbCr, vbLf)
+    s = Replace(s, Chr(11), vbLf)
+    s = Replace(s, Chr(12), vbLf)
+    CleanText = s
+End Function
+
+Private Function Flat(ByVal s As String) As String
+    Flat = Replace(Replace(CleanText(s), vbLf, " "), vbTab, " ")
+End Function
+
+Private Function OneLine(ByVal s As String, ByVal limit As Long) As String
+    s = Trim$(Flat(s))
+    If Len(s) > limit Then s = Left$(s, limit) & "..."
+    OneLine = s
+End Function
+"""
+
+OUTLINE_VBA = """Option Explicit
+
+Function PiMain() As String
+    Dim p As Paragraph, n As Long, level As Long, found As Long, s As String, title As String
+    s = "paragraph" & vbTab & "level" & vbTab & "page" & vbTab & "text" & vbLf
+    For Each p In ActiveDocument.Paragraphs
+        n = n + 1
+        level = p.OutlineLevel
+        If level <= {max_level} Then
+            title = OneLine(p.Range.Text, 200)
+            If Len(title) > 0 Then
+                found = found + 1
+                s = s & n & vbTab & level & vbTab & p.Range.Information(1) & vbTab & title & vbLf
+            End If
+        End If
+        If Not PiTimeLeft() Then
+            PiMain = s & "(out of time: stopped at paragraph " & n & " of " & ActiveDocument.Paragraphs.Count & ")"
+            Exit Function
+        End If
+    Next p
+    PiMain = s & "(" & found & " headings in " & n & " paragraphs)"
+End Function
+""" + TEXT_HELPERS
+
+READ_PARAGRAPHS_VBA = """Option Explicit
+
+Function PiMain() As String
+    Dim doc As Document, first As Paragraph, p As Paragraph, r As Range, total As Long, last As Long, limit As Long
+    Set doc = ActiveDocument
+    total = doc.Paragraphs.Count
+    If {start} > total Then Err.Raise 5, , "start_paragraph {start} is past the last paragraph (" & total & ")"
+    Set first = doc.Paragraphs({start})
+    last = {end}
+    If last = 0 Then
+        limit = first.OutlineLevel
+        If limit = 10 Then limit = 9
+        last = {start}
+        Set p = first.Next
+        Do Until p Is Nothing
+            If p.OutlineLevel <= limit Then Exit Do
+            last = last + 1
+            Set p = p.Next
+        Loop
+        If p Is Nothing Then
+            Set r = doc.Range(first.Range.Start, doc.Content.End)
+        Else
+            Set r = doc.Range(first.Range.Start, p.Range.Start)
+        End If
+    Else
+        If last > total Then last = total
+        Set r = doc.Range(first.Range.Start, doc.Paragraphs(last).Range.End)
+    End If
+    PiMain = "paragraphs {start}-" & last & " of " & total & ", pages " & doc.Range(r.Start, r.Start).Information(1) _
+        & "-" & r.Information(1) & vbLf & CleanText(r.Text)
+End Function
+""" + TEXT_HELPERS
+
+READ_PAGES_VBA = """Option Explicit
+
+Function PiMain() As String
+    Dim doc As Document, r As Range, pages As Long, last As Long, startPos As Long, endPos As Long
+    Set doc = ActiveDocument
+    pages = doc.ComputeStatistics(2)
+    If {start} > pages Then Err.Raise 5, , "start_page {start} is past the last page (" & pages & ")"
+    last = {end}
+    If last > pages Then last = pages
+    startPos = doc.GoTo(What:=1, Which:=1, Count:={start}).Start
+    If last < pages Then
+        endPos = doc.GoTo(What:=1, Which:=1, Count:=last + 1).Start
+    Else
+        endPos = doc.Content.End
+    End If
+    Set r = doc.Range(startPos, endPos)
+    PiMain = "pages {start}-" & last & " of " & pages & ", paragraphs " & doc.Range(0, startPos + 1).Paragraphs.Count _
+        & "-" & doc.Range(0, endPos).Paragraphs.Count & vbLf & CleanText(r.Text)
+End Function
+""" + TEXT_HELPERS
+
+# Paragraph numbers grow from the previous match and the heading search stops at the previous match, so a long
+# document is walked about once however many matches there are.
+FIND_VBA = """Option Explicit
+
+Function PiMain() As String
+    Dim doc As Document, r As Range, h As Paragraph, what As String, s As String, heading As String
+    Dim found As Long, index As Long, lastPos As Long, prevStart As Long, before As Long, after As Long
+    Set doc = ActiveDocument
+{what}
+    s = "paragraph" & vbTab & "page" & vbTab & "heading" & vbTab & "context ([[match]])" & vbLf
+    index = 1
+    prevStart = -1
+    Set r = doc.Content
+    With r.Find
+        .ClearFormatting
+        .Text = what
+        .Forward = True
+        .Wrap = 0
+        .Format = False
+        .MatchCase = {match_case}
+        .MatchWholeWord = {whole_word}
+        .MatchWildcards = {wildcards}
+        Do While .Execute
+            If r.End <= r.Start Then Exit Do
+            found = found + 1
+            If found <= {max_results} Then
+                index = index + doc.Range(lastPos, r.Start + 1).Paragraphs.Count - 1
+                lastPos = r.Start
+                Set h = r.Paragraphs(1)
+                Do Until h Is Nothing
+                    If h.Range.End <= prevStart Then Exit Do
+                    If h.OutlineLevel < 10 Then
+                        heading = OneLine(h.Range.Text, 60)
+                        Exit Do
+                    End If
+                    Set h = h.Previous
+                Loop
+                If h Is Nothing Then heading = ""
+                prevStart = r.Start
+                before = r.Start - {context}
+                If before < 0 Then before = 0
+                after = r.End + {context}
+                If after > doc.Content.End Then after = doc.Content.End
+                s = s & index & vbTab & r.Information(1) & vbTab & heading & vbTab & Flat(doc.Range(before, r.Start).Text) _
+                    & "[[" & Flat(r.Text) & "]]" & Flat(doc.Range(r.End, after).Text) & vbLf
+            End If
+            If Not PiTimeLeft() Then
+                PiMain = s & "(out of time: counted " & found & " matches up to paragraph " & index & ")"
+                Exit Function
+            End If
+            r.Collapse 0
+        Loop
+    End With
+    PiMain = s & "(" & found & " matches" & IIf(found > {max_results}, ", first {max_results} shown", "") & ")"
+End Function
+""" + TEXT_HELPERS
+
+# ASK and FILLIN fields open a prompt on update and would freeze Word; TOC fields are updated as tables of contents.
+UPDATE_FIELDS_VBA = """Option Explicit
+
+Function PiMain() As String
+    Dim story As Range, r As Range, f As Field, toc As TableOfContents, tof As TableOfFigures
+    Dim updated As Long, prompts As Long, s As String
+    For Each story In ActiveDocument.StoryRanges
+        Set r = story
+        Do Until r Is Nothing
+            For Each f In r.Fields
+                Select Case f.Type
+                    Case 38, 39
+                        prompts = prompts + 1
+                    Case 13
+                    Case Else
+                        If f.Update Then
+                            updated = updated + 1
+                        Else
+                            s = s & "failed: " & OneLine(f.Code.Text, 100) & vbLf
+                        End If
+                End Select
+            Next f
+            Set r = r.NextStoryRange
+        Loop
+    Next story
+    For Each toc In ActiveDocument.TablesOfContents
+        toc.Update
+    Next toc
+    For Each tof In ActiveDocument.TablesOfFigures
+        tof.Update
+    Next tof
+    PiMain = s & updated & " fields updated, " & ActiveDocument.TablesOfContents.Count & " tables of contents, " _
+        & ActiveDocument.TablesOfFigures.Count & " tables of figures" _
+        & IIf(prompts > 0, ", skipped " & prompts & " ASK/FILLIN fields (they open a prompt)", "")
+End Function
+""" + TEXT_HELPERS
+FIXED_TIMEOUT = 300  # seconds for the built-in VBA tools; pagination of a long hidden document takes a while
+
+
+def outline_code(max_level):
+    if not 1 <= max_level <= 9:
+        raise ValueError("max_level은 1~9입니다")
+    return OUTLINE_VBA.format(max_level=max_level)
+
+
+def read_text_code(start_paragraph, end_paragraph, start_page, end_page):
+    if (start_paragraph is None) == (start_page is None):
+        raise ValueError("start_paragraph와 start_page 중 하나만 지정하세요")
+    if start_paragraph is not None:
+        if end_page is not None:
+            raise ValueError("end_page는 start_page와 함께 씁니다")
+        if start_paragraph < 1 or (end_paragraph is not None and end_paragraph < start_paragraph):
+            raise ValueError("문단 번호는 1부터이고 end_paragraph는 start_paragraph 이상이어야 합니다")
+        return READ_PARAGRAPHS_VBA.format(start=start_paragraph, end=end_paragraph or 0)
+    if end_paragraph is not None:
+        raise ValueError("end_paragraph는 start_paragraph와 함께 씁니다")
+    end_page = start_page if end_page is None else end_page
+    if start_page < 1 or end_page < start_page:
+        raise ValueError("쪽 번호는 1부터이고 end_page는 start_page 이상이어야 합니다")
+    return READ_PAGES_VBA.format(start=start_page, end=end_page)
+
+
+def find_code(text, match_case, whole_word, wildcards, max_results, context):
+    if not text or len(text) > 255:
+        raise ValueError("text는 1~255자여야 합니다(Word 찾기 제한)")
+    flag = {True: "True", False: "False"}
+    return FIND_VBA.format(what=vba_text("what", text), match_case=flag[match_case], whole_word=flag[whole_word],
+                           wildcards=flag[wildcards], max_results=max(1, min(max_results, 500)),
+                           context=max(0, min(context, 200)))
+
+
 def _close_opened():
     """On disconnect: close what open_document opened, discarding changes, and quit the hidden Word it started."""
     global _own_word
@@ -543,7 +830,7 @@ async def _call(function, *args, timeout=None, timeout_help=TIMEOUT_HELP):
 
 
 def create_server():
-    server = MCPServer("Word VBA", version="1.2.0")
+    server = MCPServer("Word VBA", version="1.3.0")
 
     @server.tool(annotations={"readOnlyHint": True, "destructiveHint": False})
     async def list_documents() -> dict[str, Any]:
@@ -574,6 +861,8 @@ def create_server():
 
         code must define `Function PiMain() As String`; helper Subs/Functions may follow. The target document
         (document name/path, or the active one) is ActiveDocument while it runs. Build output with vbLf.
+        This is VBA, not VB.NET: return with `PiMain = s` (no Return), Dim then assign on the next line, x = x + 1,
+        Set for objects, Is Nothing, <> and And/Or, ' comments, "" inside strings, On Error GoTo instead of Try.
         Return only what the task needs (counts, matching lines, one section), not whole documents.
         Output over max_chars (default 8000) is cut; the rest is kept for read_output.
         Long loops: `If Not PiTimeLeft() Then` stop and return the partial result plus where to resume.
@@ -583,13 +872,72 @@ def create_server():
         Word facts: Range.Information(1) = printed page number (what a TOC shows), Information(3) = page counted
         from the first page; Information forces page layout, so call it for headings, not every paragraph.
         TOC entries are Hyperlinks whose SubAddress is a hidden _Toc bookmark (Bookmarks.ShowHidden = True) on the
-        heading; Paragraph.OutlineLevel 1-9 = heading level, 10 = body text; Fields(i).Code / .Result / .Update,
-        Fields.Update = F9, TablesOfContents(1).Update refreshes TOC pages. Loop with For Each over collections;
-        Paragraphs(i) by index is slow on long documents.
+        heading; Paragraph.OutlineLevel 1-9 = heading level, 10 = body text; Fields(i).Code / .Result.
+        Loop with For Each over collections; Paragraphs(i) by index is slow on long documents.
+        For headings, reading, searching and field updates use get_outline, read_text, find_text, update_fields.
         """
         timeout = max(5, min(timeout_seconds, 580))
         return await _call(_run_vba, code, document, undo_name, timeout, max(500, min(max_chars, MAX_OUTPUT)),
                            timeout=timeout)
+
+    @server.tool(annotations={"readOnlyHint": True, "destructiveHint": False})
+    async def document_info(document: str | None = None) -> dict[str, Any]:
+        """Counts and state of a document (default: the active one): pages, words, paragraphs, sections, tables,
+        fields, tables of contents, comments, revisions, track changes, shapes, protection, read-only, saved."""
+        return await _call(_document_info, document, timeout=120)
+
+    @server.tool(annotations={"readOnlyHint": True, "destructiveHint": False})
+    async def get_outline(document: str | None = None, max_level: int = 9) -> dict[str, Any]:
+        """Headings (OutlineLevel 1..max_level) as tab-separated lines: paragraph number, level, printed page
+        number (what a TOC shows), text. Pass a paragraph number to read_text to read that section."""
+        try:
+            code = outline_code(max_level)
+        except ValueError as error:
+            raise ToolError(str(error)) from None
+        return await _call(_run_vba, code, document, "MCP: outline", FIXED_TIMEOUT, DEFAULT_OUTPUT,
+                           timeout=FIXED_TIMEOUT)
+
+    @server.tool(annotations={"readOnlyHint": True, "destructiveHint": False})
+    async def read_text(document: str | None = None, start_paragraph: int | None = None,
+                        end_paragraph: int | None = None, start_page: int | None = None,
+                        end_page: int | None = None) -> dict[str, Any]:
+        """Read part of a document as text. Give start_paragraph or start_page, not both.
+
+        start_paragraph without end_paragraph reads a heading's whole section (up to the next heading of the same
+        or a higher level); for body text, up to the next heading. Pages count from the first physical page
+        (not the printed number); end_page defaults to start_page. The first line gives the paragraph and page
+        range. Table cells end with a tab. Long text is cut and continues with read_output.
+        """
+        try:
+            code = read_text_code(start_paragraph, end_paragraph, start_page, end_page)
+        except ValueError as error:
+            raise ToolError(str(error)) from None
+        return await _call(_run_vba, code, document, "MCP: read text", FIXED_TIMEOUT, DEFAULT_OUTPUT,
+                           timeout=FIXED_TIMEOUT)
+
+    @server.tool(annotations={"readOnlyHint": True, "destructiveHint": False})
+    async def find_text(text: str, document: str | None = None, match_case: bool = False, whole_word: bool = False,
+                        wildcards: bool = False, max_results: int = 30, context: int = 40) -> dict[str, Any]:
+        """Find text in the document body (not headers, footers or footnotes) with Word's Find.
+
+        Returns tab-separated lines: paragraph number, printed page number, nearest heading above, and context
+        characters on each side with the match in [[ ]], then the total count. wildcards=true uses Word wildcard
+        syntax (?, *, [a-z], {n}, <word>), not regular expressions; ^p is a paragraph mark. Up to 255 characters.
+        """
+        try:
+            code = find_code(text, match_case, whole_word, wildcards, max_results, context)
+        except ValueError as error:
+            raise ToolError(str(error)) from None
+        return await _call(_run_vba, code, document, "MCP: find", FIXED_TIMEOUT, DEFAULT_OUTPUT,
+                           timeout=FIXED_TIMEOUT)
+
+    @server.tool(annotations={"readOnlyHint": False, "destructiveHint": False})
+    async def update_fields(document: str | None = None) -> dict[str, Any]:
+        """Update every field in all parts of the document (body, headers, footers, text boxes), then tables of
+        contents and figures with their page numbers. ASK/FILLIN fields are skipped because they open a prompt.
+        Does not save; one Ctrl+Z entry undoes it."""
+        return await _call(_run_vba, UPDATE_FIELDS_VBA, document, "MCP: update fields", FIXED_TIMEOUT,
+                           DEFAULT_OUTPUT, timeout=FIXED_TIMEOUT)
 
     @server.tool(annotations={"readOnlyHint": True, "destructiveHint": False})
     async def read_output(output_id: str, offset: int, max_chars: int = DEFAULT_OUTPUT) -> dict[str, Any]:

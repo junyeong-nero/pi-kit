@@ -1,6 +1,8 @@
 import asyncio
 from pathlib import Path
+import re
 import sys
+from types import SimpleNamespace
 import tempfile
 import threading
 import unittest
@@ -11,8 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "mcp/word-vba"))
 from mcp.server.mcpserver.exceptions import ToolError
 
 import word_vba
-from word_vba import (ERROR_MARK, KEPT_OUTPUTS, MESSAGE_MARK, _call, build_module, check_syntax, com_detail,
-                      parse_result, read_stored_output, user_line)
+from word_vba import (ERROR_MARK, KEPT_OUTPUTS, MESSAGE_MARK, UPDATE_FIELDS_VBA, _call, build_module, check_syntax,
+                      com_detail, find_code, outline_code, parse_result, read_stored_output, read_text_code, user_line,
+                      vba_text)
 
 VALID = '''Option Explicit
 ' 주석: If 없이 End If라고 적어도 됨
@@ -53,11 +56,14 @@ Function PiMain() As String
     Wend
     #If VBA7 Then
     #End If
+    If Not f Is Nothing Then Set f = Nothing
+    If total >= 1 And total <= 9 Then s = s & "http://x != y // z += 1"
     PiMain = s & Format(Now, "yyyy") & Helper()
 Done:
 End Function
 
-Private Function Helper() As String
+Private Function Helper(Optional ByVal n As Long = 1) As String
+    Const LIMIT As Long = 10
     On Error GoTo Failed
     Helper = "ok"
     Exit Function
@@ -117,6 +123,22 @@ class WordVbaTest(unittest.TestCase):
                 self.assertIn(text, issues, code)
         with self.assertRaisesRegex(ValueError, "구문 오류(.|\n)*2행의 If"):
             build_module("Function PiMain() As String\n  If x Then\nEnd Function", "PiRun_1")
+
+    def test_syntax_check_explains_syntax_borrowed_from_other_languages(self):
+        cases = {
+            "Return s": "Return", "Dim n As Long = 1": "Dim과 함께", "n += 1": "+=", "s &= t": "+=",
+            "Continue For": "Continue", "Try": "Try/Catch", "Catch ex As Exception": "Try/Catch",
+            "If a != b Then x = 1": "<>", "If a AndAlso b Then x = 1": "And", "x = 1 // 주석": "'",
+            "If p = Nothing Then x = 1": "Is Nothing",
+        }
+        for line, expected in cases.items():
+            issues = check_syntax(f"Function PiMain() As String\n    {line}\nEnd Function")
+            self.assertEqual(len(issues), 1, line)
+            self.assertIn("2행: ", issues[0], line)
+            self.assertIn(expected, issues[0], line)
+        issues = check_syntax("Function PiMain() As String\n  If a Then\n  Else If b Then\n  End If\nEnd Function")
+        self.assertIn("3행: Else If가 아니라 ElseIf", "\n".join(issues))
+        self.assertIn('"" 두 개', check_syntax('Function PiMain() As String\n  PiMain = "a\\"b"\nEnd Function')[0])
 
     def test_module_lines_map_back_to_the_users_code(self):
         code = "Option Explicit\nFunction PiMain() As String\n  PiMain = Foo\nEnd Function"
@@ -192,6 +214,91 @@ class WordVbaTest(unittest.TestCase):
             self.assertNotIn("previous_run", await _call(lambda: {"output": "ok"}, timeout=1))
 
         asyncio.run(scenario())
+
+
+def evaluate_vba_text(lines, name):
+    """Evaluate the assignments vba_text writes: string literals and ChrW joined with &."""
+    units = []
+    for line in lines.split("\n"):
+        expression = line.strip()[len(name) + 3:]
+        for literal, code in re.findall(r'"((?:[^"]|"")*)"|ChrW\((\d+)\)', expression):
+            if code:
+                units.append(int(code))
+            else:
+                units.extend(ord(c) for c in literal.replace('""', '"'))
+    return b"".join(u.to_bytes(2, "little") for u in units).decode("utf-16-le")
+
+
+class FixedToolsTest(unittest.TestCase):
+    def built_in_codes(self):
+        return [outline_code(3), read_text_code(12, None, None, None), read_text_code(1, 40, None, None),
+                read_text_code(None, None, 2, None), read_text_code(None, None, 2, 5),
+                find_code('한글 "따옴표" ^p 😀', True, False, True, 10, 30), UPDATE_FIELDS_VBA]
+
+    def test_built_in_vba_passes_the_syntax_check_and_stays_ascii(self):
+        for code in self.built_in_codes():
+            self.assertEqual(check_syntax(code), [], code)
+            build_module(code, "PiRun_1")
+            self.assertTrue(code.isascii(), code)  # VBA keeps module source in the ANSI code page
+            self.assertTrue(all(len(line) < 1023 for line in code.split("\n")))
+            self.assertNotIn("{", code)  # every placeholder filled
+
+    def test_strings_go_into_vba_without_losing_characters(self):
+        for text in ['한글 "인용" 검색', "a" * 255, "가" * 255, "줄\n바꿈\t탭 😀", '"']:
+            lines = vba_text("what", text)
+            self.assertTrue(lines.isascii())
+            self.assertTrue(all(len(line) < 1023 for line in lines.split("\n")))
+            self.assertEqual(check_syntax(f"Function PiMain() As String\n{lines}\nEnd Function"), [])
+            self.assertEqual(evaluate_vba_text(lines, "what"), text)
+
+    def test_arguments_are_filled_in_and_checked(self):
+        self.assertIn("If level <= 3 Then", outline_code(3))
+        section = read_text_code(12, None, None, None)
+        self.assertIn("doc.Paragraphs(12)", section)
+        self.assertIn("last = 0", section)  # 0 = up to the end of the heading's section
+        self.assertIn("last = 40", read_text_code(1, 40, None, None))
+        self.assertIn("last = 2\n", read_text_code(None, None, 2, None))  # end_page defaults to start_page
+        found = find_code("x", True, False, True, 9999, -5)
+        self.assertIn(".MatchCase = True", found)
+        self.assertIn(".MatchWholeWord = False", found)
+        self.assertIn(".MatchWildcards = True", found)
+        self.assertIn("If found <= 500 Then", found)
+        self.assertIn("before = r.Start - 0", found)
+        for args, message in [((None, None, None, None), "하나만"), ((1, None, 1, None), "하나만"),
+                              ((5, 4, None, None), "end_paragraph"), ((0, None, None, None), "1부터"),
+                              ((None, None, 3, 2), "end_page"), ((1, None, None, 2), "end_page"),
+                              ((None, 2, 1, None), "end_paragraph")]:
+            with self.assertRaisesRegex(ValueError, message, msg=args):
+                read_text_code(*args)
+        for level in (0, 10):
+            with self.assertRaisesRegex(ValueError, "max_level"):
+                outline_code(level)
+        for text in ("", "a" * 256):
+            with self.assertRaisesRegex(ValueError, "255"):
+                find_code(text, False, False, False, 30, 40)
+
+    def test_update_fields_skips_prompting_fields(self):
+        self.assertIn("Case 38, 39\n                        prompts = prompts + 1", UPDATE_FIELDS_VBA)  # ASK, FILLIN
+        self.assertIn("NextStoryRange", UPDATE_FIELDS_VBA)
+
+    def test_document_info_reads_counts_without_vba(self):
+        count = lambda n: SimpleNamespace(Count=n)
+        doc = SimpleNamespace(Name="a.docx", FullName=r"C:\a.docx", ReadOnly=True, Saved=True,
+                              ComputeStatistics=lambda kind: {2: 12, 0: 3400}[kind], Paragraphs=count(300),
+                              Sections=count(2), Tables=count(4), Fields=count(9), TablesOfContents=count(1),
+                              Comments=count(0), Revisions=count(5), TrackRevisions=-1, InlineShapes=count(3),
+                              Shapes=count(0), ProtectionType=1)
+        with mock.patch.object(word_vba, "_word"), mock.patch.object(word_vba, "_target", return_value=doc):
+            info = word_vba._document_info(None)
+        self.assertEqual((info["pages"], info["words"], info["paragraphs"], info["revisions"]), (12, 3400, 300, 5))
+        self.assertEqual((info["track_revisions"], info["protection"]), (True, "comments only"))
+
+    def test_server_lists_the_fixed_tools(self):
+        async def names():
+            return sorted(tool.name for tool in await word_vba.create_server().list_tools())
+        self.assertEqual(asyncio.run(names()), ["close_document", "document_info", "find_text", "get_outline",
+                                                "list_documents", "open_document", "read_output", "read_text",
+                                                "run_vba", "update_fields"])
 
 
 class FakeWindow:

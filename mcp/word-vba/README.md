@@ -2,7 +2,7 @@
 
 Word에서 열어 둔 문서에 에이전트가 쓴 VBA를 실행하는 동봉 MCP 서버입니다. `config/mcp.json`의 서버 이름은 `word_vba`입니다.
 
-- **도구:** `list_documents`(열린 문서 목록), `open_document`(파일을 숨겨서 열기), `close_document`(문서 닫기), `run_vba`(VBA 실행), `read_output`(긴 결과 이어 읽기). 도구가 적어 모델에 보내는 도구 설명이 짧습니다.
+- **도구:** `list_documents`(열린 문서 목록), `open_document`(파일을 숨겨서 열기), `close_document`(문서 닫기), `run_vba`(VBA 실행), `read_output`(긴 결과 이어 읽기)와 자주 하는 작업용 고정 도구 `document_info`, `get_outline`, `read_text`, `find_text`, `update_fields`. 고정 도구는 모델이 VBA를 짜지 않아도 되고 느린 호출을 피하도록 미리 짠 코드를 씁니다.
 - **실행:** pi 내장 MCP 기능이 동봉 Python으로 `python -I -X utf8 -B -m word_vba`를 실행합니다. `python313._pth`가 이 폴더를 모듈 경로에 넣습니다. Word 연결에는 동봉 `pywin32`를 씁니다.
 - **필요 설정:** Word의 파일 → 옵션 → 보안 센터 → 보안 센터 설정 → 매크로 설정에서 "VBA 프로젝트 개체 모델에 안전하게 액세스"를 켜고 Word를 다시 시작합니다. 꺼져 있으면 `run_vba`가 이 안내를 오류로 돌려줍니다. 이 설정은 PC의 다른 프로그램에도 적용되므로 회사 보안 정책을 먼저 확인하세요.
 
@@ -14,6 +14,16 @@ Word에서 열어 둔 문서에 에이전트가 쓴 VBA를 실행하는 동봉 M
 - 숨긴 문서는 화면에서 닫을 수 없으니 `close_document(document, save)`로 닫습니다. 저장하지 않은 변경이 있으면 `save`를 정해야 닫습니다(`true` 저장, `false` 버림). MCP가 띄운 Word는 마지막 문서를 닫을 때 함께 종료합니다.
 - MCP 연결이 끊기면(pi 종료·재연결) `open_document`로 연 문서를 **저장하지 않고** 모두 닫고, MCP가 띄운 Word도 종료합니다. 사용자가 직접 연 문서는 닫지 않습니다. VBA가 실행 중이면 끝날 때까지 최대 30초 기다리고, 그래도 끝나지 않으면 닫지 않고 종료합니다. MCP 프로세스가 강제 종료되면 정리할 기회가 없어 숨은 `WINWORD.EXE`가 남을 수 있습니다.
 
+## 고정 도구
+
+`document_info`만 Python에서 Word를 직접 부르고(VBA 접근 설정이 없어도 동작), 나머지는 미리 짠 VBA를 `run_vba`와 같은 방식으로 실행합니다. 그래서 숨긴 문서 처리, 실행 취소 하나로 묶기, 시간 제한(300초, 넘기면 중간 결과), 긴 결과 나눠 읽기가 같습니다. 검색어 같은 문자열은 VBA 모듈의 코드 페이지에서 깨지지 않도록 `ChrW`로 넣습니다.
+
+- **`document_info(document)`:** 쪽·단어·문단·구역·표·필드·목차·메모·변경 내용 수, 변경 내용 추적, 도형 수, 보호 종류, 읽기 전용, 저장 여부.
+- **`get_outline(document, max_level=9)`:** 개요 수준 1~`max_level` 문단을 `문단 번호, 수준, 인쇄 쪽 번호, 제목` 탭 구분 줄로 돌려줍니다. 쪽 번호는 목차에 나오는 번호(`Information(1)`)이며 제목에만 계산합니다.
+- **`read_text(document, start_paragraph | start_page, ...)`:** 문단 번호 또는 쪽 범위로 본문을 읽습니다. `end_paragraph`를 생략하면 제목 문단은 같거나 높은 수준의 다음 제목 전까지(그 절 전체), 본문 문단은 다음 제목 전까지 읽습니다. 쪽은 첫 쪽부터 센 물리 쪽 번호이며 `end_page`의 기본값은 `start_page`입니다. 첫 줄에 문단·쪽 범위가 나오고, 표 셀은 탭으로 끝납니다.
+- **`find_text(text, document, match_case, whole_word, wildcards, max_results=30, context=40)`:** Word 찾기로 본문(머리글·바닥글·각주 제외)을 검색해 `문단 번호, 인쇄 쪽 번호, 위쪽 가장 가까운 제목, 앞뒤 문맥([[찾은 부분]])`과 총 개수를 돌려줍니다. `wildcards`는 정규식이 아니라 Word 와일드카드 문법입니다. 검색어는 Word 제한인 255자까지입니다.
+- **`update_fields(document)`:** 본문·머리글·바닥글·텍스트 상자의 필드를 하나씩 갱신한 뒤 목차와 그림·표 목차를 쪽 번호까지 갱신합니다. `ASK`·`FILLIN` 필드는 입력 창을 띄워 Word를 멈추게 하므로 건너뛰고 개수만 알려 줍니다. 저장하지 않으며 Ctrl+Z 한 번으로 되돌립니다.
+
 ## `run_vba` 동작
 
 1. 코드에 인자 없는 `Function PiMain() As String`이 있는지 확인합니다. 보조 `Sub`·`Function`은 함께 써도 됩니다. Word에 넣기 전에 블록 짝(If/End If, For/Next, Do/Loop, With, Select Case, Sub/Function 등)과 따옴표를 검사해, 문제가 있으면 `code` 기준 행 번호와 함께 바로 돌려줍니다. 올바른 코드를 거부하지 않도록 문장 맨 앞의 블록 키워드만 봅니다.
@@ -24,7 +34,7 @@ Word에서 열어 둔 문서에 에이전트가 쓴 VBA를 실행하는 동봉 M
 
 ### 오류 안내
 
-- **실행 전 검사:** `VBA 구문 오류(실행 전 검사, Word에는 넣지 않음)`와 항목별 행 번호
+- **실행 전 검사:** `VBA 구문 오류(실행 전 검사, Word에는 넣지 않음)`와 항목별 행 번호. 모델이 다른 언어에서 가져오기 쉬운 문법(`Return 값`, `Dim x As Long = 1`, `+=`, `Continue For`, `Try/Catch`, `Else If`, `!=`·`==`·`AndAlso`, `//` 주석, `Set` 없는 `= Nothing`)은 VBA로 고쳐 쓰는 방법을 함께 알려 줍니다. 문자열을 빼고 문장 맨 앞이나 연산자만 보므로 올바른 VBA는 거부하지 않습니다.
 - **컴파일 실패:** 검사를 통과해도 선언하지 않은 변수, 없는 속성 이름 등으로 컴파일이 안 되면 `VBA를 컴파일하지 못해 실행하지 않았습니다`와 Word 메시지, 확인할 항목을 돌려줍니다. VBA 편집기가 오류 줄을 선택했으면 그 줄도 알려줍니다.
 - **실행 중 오류:** `VBA 실행 오류 <번호>: <설명>`
 - **시간 초과 뒤 실패:** 컴파일 오류 창 때문에 시간 초과가 난 뒤 창을 닫아 실패로 끝나면, 그 이유를 다음 호출 결과의 `previous_run`에 담습니다.
