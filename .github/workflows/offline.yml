@@ -231,10 +231,11 @@ jobs:
                   polish = stage / "node_modules/pi-polish/extensions/tools.ts"
                   text = polish.read_text(encoding="utf-8")
                   for old, new, count in (
-                      ('codemode: "code" };', 'codemode: "code", powershell: "bash" };', 1),
+                      ('web_fetch: "fetch" };', 'web_fetch: "fetch", powershell: "bash" };', 1),
                       ('\t\tcase "bash":\n', '\t\tcase "bash":\n\t\tcase "powershell":\n', 1),
-                      ('= toolName === "bash"', '= (toolName === "bash" || toolName === "powershell")', 2),
-                      ('m.toolName === "bash"', '(m.toolName === "bash" || m.toolName === "powershell")', 2),
+                      ('(toolName === "bash" ? args?.command', '((toolName === "bash" || toolName === "powershell") ? args?.command', 1),
+                      ('= toolName === "bash"', '= (toolName === "bash" || toolName === "powershell")', 1),
+                      ('m.toolName === "bash"', '(m.toolName === "bash" || m.toolName === "powershell")', 1),
                       ('\t\t\tbox.addChild(new Text(theme.fg("dim", `  └ ${stats}`), 0, 0));\n',
                        '\t\t\tconst encoding = resultText(result as Result).match(/ \\[((?:원래 인코딩|영문만 있던 파일|UTF-|CP949)[^\\n]*)\\]$/)?.[1];\n'
                        '\t\t\tbox.addChild(new Text(theme.fg("dim", `  └ ${stats}`) + (encoding ? theme.fg("accent", ` · ${encoding}`) : ""), 0, 0));\n', 1),
